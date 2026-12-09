@@ -5,11 +5,31 @@ import urllib.error
 import urllib.request
 
 
+def get_groq_api_key(explicit_key: str | None = None) -> str:
+  if explicit_key and str(explicit_key).strip():
+    return str(explicit_key).strip()
+  try:
+    import streamlit as st
+
+    if "GROQ_API_KEY" in st.secrets:
+      val = str(st.secrets["GROQ_API_KEY"]).strip()
+      if val:
+        return val
+  except Exception:
+    pass
+  return os.getenv("GROQ_API_KEY", "").strip()
+
+
 def _build_cache_key(
     entity: str, period_label: str, low_chats: list[dict], matrix: list[dict]
 ):
   payload = json.dumps(
-      {"entity": entity, "period": period_label, "low_chats": low_chats, "matrix": matrix},
+      {
+          "entity": entity,
+          "period": period_label,
+          "low_chats": low_chats,
+          "matrix": matrix,
+      },
       sort_keys=True,
       default=str,
   )
@@ -19,7 +39,7 @@ def _build_cache_key(
 def _fallback_summary(
     entity: str, low_chats: list[dict], matrix: list[dict]
 ) -> dict:
-  """Deterministic fallback when no LLM API key is configured, so testing still works."""
+  """Deterministic fallback when no LLM API key is configured or API call fails."""
   top_criteria = [
       m["criterion"]
       for m in matrix
@@ -59,22 +79,21 @@ def summarize_mistakes_with_llm(
     matrix: list[dict],
     cache: dict | None = None,
     api_key: str | None = None,
-    model: str = "gemini-2.5-flash",
+    model: str = "llama-3.1-8b-instant",
 ) -> dict:
-  """Summarize an agent's or AI's mistakes using Gemini API, with caching and fallback."""
+  """Summarize an agent's or AI's mistakes using Groq API, with caching and fallback."""
   if cache is None:
     cache = {}
-  key = _build_cache_key(entity, period_label, low_chats, matrix)
-  if key in cache:
-    return cache[key]
+  cache_key = _build_cache_key(entity, period_label, low_chats, matrix)
+  if cache_key in cache:
+    return cache[cache_key]
 
-  key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-  if not key or not low_chats:
+  resolved_key = get_groq_api_key(api_key)
+  if not resolved_key or not low_chats:
     res = _fallback_summary(entity, low_chats, matrix)
-    cache[key] = res
+    cache[cache_key] = res
     return res
 
-  # Keep prompt compact and grounded only in actual sheet evidence
   evidence = [
       {
           "date": item.get("date"),
@@ -99,32 +118,41 @@ def summarize_mistakes_with_llm(
       f"Low-score chats & notes: {json.dumps(evidence, default=str)}"
   )
 
-  url = (
-      "https://generativelanguage.googleapis.com/v1beta/models/"
-      f"{model}:generateContent?key={key}"
-  )
-  body = json.dumps({
-      "contents": [{"parts": [{"text": prompt}]}],
-      "generationConfig": {"responseMimeType": "application/json"},
-  }).encode("utf-8")
+  payload = {
+      "model": model,
+      "temperature": 0.2,
+      "response_format": {"type": "json_object"},
+      "messages": [
+          {
+              "role": "system",
+              "content": (
+                  "You are a concise Chat QA analyst. Respond only with valid"
+                  " JSON."
+              ),
+          },
+          {"role": "user", "content": prompt},
+      ],
+  }
 
   req = urllib.request.Request(
-      url,
-      data=body,
-      headers={"Content-Type": "application/json"},
+      "https://api.groq.com/openai/v1/chat/completions",
+      data=json.dumps(payload).encode("utf-8"),
+      headers={
+          "Authorization": f"Bearer {resolved_key}",
+          "Content-Type": "application/json",
+          "User-Agent": "GoZayaan-QA-Report/1.0",
+      },
       method="POST",
   )
 
   try:
     with urllib.request.urlopen(req, timeout=25) as resp:
       raw = json.loads(resp.read().decode("utf-8"))
-      text_out = (
-          raw["candidates"][0]["content"]["parts"][0]["text"].strip()
-      )
+      text_out = raw["choices"][0]["message"]["content"].strip()
       parsed = json.loads(text_out)
       result = {
           "entity": entity,
-          "source": f"gemini:{model}",
+          "source": f"groq:{model}",
           "headline": parsed.get("headline", ""),
           "mistake_themes": parsed.get("mistake_themes", []),
           "action_items": parsed.get("action_items", []),
@@ -132,25 +160,5 @@ def summarize_mistakes_with_llm(
   except (urllib.error.URLError, KeyError, ValueError, json.JSONDecodeError):
     result = _fallback_summary(entity, low_chats, matrix)
 
-  cache[key] = result
+  cache[cache_key] = result
   return result
-
-
-if __name__ == "__main__":
-  from metrics import build_improvement_matrix, summarize_scores
-  from parser import load_chat_qa
-
-  rows, crit_cols = load_chat_qa(
-      "GoZayaan_Chat_QA_Proper_Chat_Scorecard (2).xlsx"
-  )
-  summaries = summarize_scores(rows, low_threshold=7.0)
-  ai_rows = [r for r in rows if r["Actor"] == "AI"]
-  ai_matrix = build_improvement_matrix(ai_rows, crit_cols)
-
-  ai_summary = summarize_mistakes_with_llm(
-      entity="AI",
-      period_label="All Loaded Data",
-      low_chats=summaries["AI"]["low_chats"],
-      matrix=ai_matrix,
-  )
-  print(json.dumps(ai_summary, indent=2))
